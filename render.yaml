@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: xiaozhi-youtube-mcp
+    env: node
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: MCP_ENDPOINT
+        sync: false
