@@ -1,28 +1,34 @@
 "use strict";
 /*
- * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js)
- * ==============================================================
- * Tu ket noi toi diem cuoi MCP cua Xiaozhi (bien MCP_ENDPOINT) va truc 24/7:
+ * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js), v1.1
+ * ====================================================================
+ * Tu ket noi toi MOT HOAC NHIEU diem cuoi MCP cua Xiaozhi va truc 24/7:
  * khi chatbot yeu cau, server tim bai tren YouTube (Piped API), tra ResourceLink,
  * va cap du lieu am thanh tung trang 100KB qua resources/read
  * (resource://read_from_http) de may chu Xiaozhi phat ra loa ESP32.
- * Giong het ban HTML, chi khac la chay tren may chu thay vi trinh duyet.
  *
  * Bien moi truong:
- *   MCP_ENDPOINT  (bat buoc) wss://api.xiaozhi.me/mcp/?token=...
- *   PORT          cong HTTP health-check (mac dinh 7860)
- *   PUBLIC_URL    dia chi cong khai cua chinh server (de tu ping giu thuc)
+ *   MCP_ENDPOINTS  nhieu diem cuoi, cach nhau bang dau phay
+ *                  VD: wss://api.xiaozhi.me/mcp/?token=AAA,wss://api.xiaozhi.me/mcp/?token=BBB
+ *   MCP_ENDPOINT   (cu) mot diem cuoi duy nhat — van duoc ho tro
+ *   PORT           cong HTTP health-check (mac dinh 7860; Render tu cap)
+ *   PUBLIC_URL     dia chi cong khai cua chinh server (de tu ping giu thuc)
  *   PIPED_INSTANCES  danh sach API Piped tuy chon, cach nhau dau phay
  */
 const http = require("http");
 const WebSocket = require("ws");
 
-const ENDPOINT = process.env.MCP_ENDPOINT || "";
 const PORT = parseInt(process.env.PORT || "7860", 10);
 const PUBLIC_URL = process.env.PUBLIC_URL || "";
 const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
+
+function parseEndpoints() {
+  const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
+  return raw.split(/[,\n;]+/).map(s => s.trim()).filter(Boolean);
+}
+const ENDPOINTS = parseEndpoints();
 
 const PIPED_INSTANCES = (process.env.PIPED_INSTANCES ||
   "https://pipedapi.kavin.rocks,https://pipedapi.adminforge.de,https://pipedapi.leptons.xyz," +
@@ -31,22 +37,23 @@ const PIPED_INSTANCES = (process.env.PIPED_INSTANCES ||
 
 let nowPlaying = null;
 const bufferCache = new Map();
-let wsState = "chua ket noi";
+const connStates = new Map(); // endpoint rut gon -> trang thai
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
+function log(...args) { console.log(new Date().toISOString(), ...args); }
 function maskUrl(u) { return String(u).replace(/token=[^&]+/i, "token=***"); }
+function shortEp(u) { return "ep#" + (ENDPOINTS.indexOf(u) + 1); }
 
-/* ---------------- HTTP health server (cho nen tang cloud) ---------------- */
+/* ---------------- HTTP health server ---------------- */
 http.createServer((req, res) => {
+  const states = ENDPOINTS.map(u => ({ endpoint: shortEp(u), state: connStates.get(u) || "?" }));
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, service: "xiaozhi-youtube-mcp-cloud",
-                             websocket: wsState, now_playing: nowPlaying }));
+                             connections: states, now_playing: nowPlaying }));
   } else {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Xiaozhi YouTube MCP dang chay. Trang thai ket noi: " + wsState + "\n");
+    res.end("Xiaozhi YouTube MCP dang chay. Ket noi: " +
+            states.map(s => s.endpoint + "=" + s.state).join(", ") + "\n");
   }
 }).listen(PORT, () => log("HTTP health server on port", PORT));
 
@@ -148,72 +155,75 @@ async function handleResourcesRead(params) {
   return { contents: [{ uri, mimeType: "audio/mpeg", blob: res.done ? DONE_BLOB : res.blob }] };
 }
 
-/* ---------------- MCP qua WebSocket toi diem cuoi Xiaozhi ---------------- */
-let reconnectDelay = 3000;
+/* ---------------- MCP qua WebSocket — moi diem cuoi mot ket noi ---------------- */
+function connectOne(endpoint) {
+  const tag = shortEp(endpoint);
+  let delay = 3000;
+  function connect() {
+    connStates.set(endpoint, "dang ket noi");
+    log(`[${tag}] Đang kết nối tới`, maskUrl(endpoint));
+    const ws = new WebSocket(endpoint);
+    const send = obj => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); };
 
-function connect() {
-  if (!ENDPOINT) {
-    wsState = "THIEU MCP_ENDPOINT";
-    log("LỖI: chưa đặt biến MCP_ENDPOINT. Hãy đặt trong Settings > Secrets của Space (hoặc biến môi trường).");
-    setTimeout(connect, 30000);
-    return;
-  }
-  wsState = "dang ket noi";
-  log("Đang kết nối tới", maskUrl(ENDPOINT));
-  const ws = new WebSocket(ENDPOINT);
-  const send = obj => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); };
-
-  ws.on("open", () => { wsState = "da ket noi"; reconnectDelay = 3000; log("Đã kết nối điểm cuối MCP ✔"); });
-  ws.on("error", e => log("Lỗi WebSocket:", e.message));
-  ws.on("close", code => {
-    wsState = "mat ket noi, dang noi lai";
-    log(`WebSocket đóng (mã ${code}). Kết nối lại sau ${reconnectDelay / 1000}s…`);
-    setTimeout(connect, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, 60000);
-  });
-  ws.on("message", async raw => {
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
-    if (!msg.method || msg.id === undefined) return;
-    try {
-      if (msg.method === "initialize") {
-        send({ jsonrpc: "2.0", id: msg.id, result: {
-          protocolVersion: (msg.params && msg.params.protocolVersion) || "2024-11-05",
-          capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
-          serverInfo: { name: "XiaoZhiYouTubeMusic-Cloud", version: "1.0.0" },
-          instructions: "Đây là MCP phát nhạc YouTube chạy 24/7. Khi người dùng yêu cầu nghe/mở/phát một bài hát, hãy gọi play_song với tên bài hát. play_song trả về ResourceLink chứa âm thanh để hệ thống phát ra loa; đừng đọc URL cho người dùng." } });
-        log("initialize ✔");
-      } else if (msg.method === "ping") {
-        send({ jsonrpc: "2.0", id: msg.id, result: {} });
-      } else if (msg.method === "tools/list") {
-        send({ jsonrpc: "2.0", id: msg.id, result: { tools: TOOLS } });
-        log("tools/list ✔");
-      } else if (msg.method === "tools/call") {
-        const name = msg.params && msg.params.name;
-        const args = (msg.params && msg.params.arguments) || {};
-        log("tools/call:", name, JSON.stringify(args));
-        const result = await callTool(name, args);
-        send({ jsonrpc: "2.0", id: msg.id, result: { ...result, isError: false } });
-      } else if (msg.method === "resources/list") {
-        send({ jsonrpc: "2.0", id: msg.id, result: { resources: [
-          { uri: RESOURCE_URI, name: "Đọc âm thanh từ HTTP",
-            description: "Đọc dữ liệu âm thanh theo từng trang bằng HTTP Range. arguments: {\"url\": \"địa chỉ âm thanh\", \"start\": 0, \"end\": 102400}; cuối luồng trả về [DONE].",
-            mimeType: "audio/mpeg" } ] } });
-      } else if (msg.method === "resources/read") {
-        const result = await handleResourcesRead(msg.params);
-        send({ jsonrpc: "2.0", id: msg.id, result });
-      } else {
-        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found: " + msg.method } });
+    ws.on("open", () => { connStates.set(endpoint, "da ket noi"); delay = 3000; log(`[${tag}] Đã kết nối điểm cuối MCP ✔`); });
+    ws.on("error", e => log(`[${tag}] Lỗi WebSocket:`, e.message));
+    ws.on("close", code => {
+      connStates.set(endpoint, "mat ket noi, dang noi lai");
+      log(`[${tag}] WebSocket đóng (mã ${code}). Kết nối lại sau ${delay / 1000}s…`);
+      setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 60000);
+    });
+    ws.on("message", async raw => {
+      let msg;
+      try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+      if (!msg.method || msg.id === undefined) return;
+      try {
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: {
+            protocolVersion: (msg.params && msg.params.protocolVersion) || "2024-11-05",
+            capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+            serverInfo: { name: "XiaoZhiYouTubeMusic-Cloud", version: "1.1.0" },
+            instructions: "Đây là MCP phát nhạc YouTube chạy 24/7. Khi người dùng yêu cầu nghe/mở/phát một bài hát, hãy gọi play_song với tên bài hát. play_song trả về ResourceLink chứa âm thanh để hệ thống phát ra loa; đừng đọc URL cho người dùng." } });
+          log(`[${tag}] initialize ✔`);
+        } else if (msg.method === "ping") {
+          send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "tools/list") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { tools: TOOLS } });
+          log(`[${tag}] tools/list ✔`);
+        } else if (msg.method === "tools/call") {
+          const name = msg.params && msg.params.name;
+          const args = (msg.params && msg.params.arguments) || {};
+          log(`[${tag}] tools/call:`, name, JSON.stringify(args));
+          const result = await callTool(name, args);
+          send({ jsonrpc: "2.0", id: msg.id, result: { ...result, isError: false } });
+        } else if (msg.method === "resources/list") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { resources: [
+            { uri: RESOURCE_URI, name: "Đọc âm thanh từ HTTP",
+              description: "Đọc dữ liệu âm thanh theo từng trang bằng HTTP Range. arguments: {\"url\": \"địa chỉ âm thanh\", \"start\": 0, \"end\": 102400}; cuối luồng trả về [DONE].",
+              mimeType: "audio/mpeg" } ] } });
+        } else if (msg.method === "resources/read") {
+          const result = await handleResourcesRead(msg.params);
+          send({ jsonrpc: "2.0", id: msg.id, result });
+        } else {
+          send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found: " + msg.method } });
+        }
+      } catch (e) {
+        log(`[${tag}] Lỗi xử lý`, msg.method, ":", e.message);
+        send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "Lỗi: " + e.message }], isError: true } });
       }
-    } catch (e) {
-      log("Lỗi xử lý", msg.method, ":", e.message);
-      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "Lỗi: " + e.message }], isError: true } });
-    }
-  });
+    });
+  }
+  connect();
 }
-connect();
 
-/* ---------------- Tu ping de giam ngu dong (neu co PUBLIC_URL) ---------------- */
+if (!ENDPOINTS.length) {
+  log("LỖI: chưa đặt MCP_ENDPOINTS / MCP_ENDPOINT. Hãy đặt trong Environment của dịch vụ trên Render.");
+} else {
+  log(`Sẽ kết nối ${ENDPOINTS.length} điểm cuối MCP.`);
+  ENDPOINTS.forEach(connectOne);
+}
+
+/* ---------------- Tu ping giu thuc ---------------- */
 if (PUBLIC_URL) {
   setInterval(() => { fetch(PUBLIC_URL).catch(() => {}); }, 10 * 60 * 1000);
   log("Keep-alive ping:", PUBLIC_URL, "mỗi 10 phút");
