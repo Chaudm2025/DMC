@@ -1,20 +1,21 @@
 "use strict";
 /*
- * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js), v1.4
+ * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js), v1.5
  * ====================================================================
- * v1.4 chong TIMEOUT: play_song chi tim bai (cac may Piped chay dua song song,
- * thang nhanh nhat thang) roi tra ResourceLink NGAY; viec lay link am thanh
- * bang yt-dlp + tai toan bo bai hat ve bo dem dien ra O NEN. resources/read
- * cho bo dem san sang roi cap tung trang 100KB (resource://read_from_http).
- * Ban v1.3 lam tat ca trong mot luc nen vuot thoi gian cho cua may chu Xiaozhi.
+ * v1.4: play_song tra loi ngay (tim kiem song song), chuan bi nhac o nen.
+ * v1.5: khau lay link nhac thu NHIEU chien luoc o nen cho den khi duoc:
+ *   1) yt-dlp + cookies voi lan luot cac player_client: web, mac dinh,
+ *      android, ios, tv, roi gia lap Chrome (impersonate).
+ *   2) Invidious (chay dua nhieu instance).
+ *   3) Piped streams (chay dua).
+ *   4) SoundCloud qua yt-dlp (phuong an cuoi, khong can cookies).
+ * Moi chien luoc loi deu ghi Logs kem ly do. Luc khoi dong server tu kiem
+ * tra lay thu link mot bai hat mau va ghi ket qua vao Logs.
  *
  * Bien moi truong:
- *   MCP_ENDPOINTS  nhieu diem cuoi, cach nhau bang dau phay
- *   MCP_ENDPOINT   (cu) mot diem cuoi duy nhat — van duoc ho tro
- *   YOUTUBE_COOKIES  noi dung file cookies.txt YouTube (de yt-dlp vuot tuong bot)
- *   PORT           cong HTTP health-check (mac dinh 7860; Render tu cap)
- *   PUBLIC_URL     dia chi cong khai cua chinh server (de tu ping giu thuc)
- *   PIPED_INSTANCES  danh sach API Piped tuy chon, cach nhau dau phay
+ *   MCP_ENDPOINTS / MCP_ENDPOINT  diem cuoi MCP cua Xiaozhi
+ *   YOUTUBE_COOKIES  noi dung file cookies.txt YouTube
+ *   PORT / PUBLIC_URL / PIPED_INSTANCES
  */
 const http = require("http");
 const fs = require("fs");
@@ -29,6 +30,7 @@ const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
 const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
+const VERSION = "1.5.0";
 
 function parseEndpoints() {
   const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
@@ -41,9 +43,13 @@ const PIPED_INSTANCES = (process.env.PIPED_INSTANCES ||
   "https://pipedapi.adminforge.de,https://pipedapi.leptons.xyz,https://pipedapi-libre.kavin.rocks")
   .split(",").map(s => s.trim()).filter(Boolean);
 
+const INVIDIOUS_INSTANCES = (process.env.INVIDIOUS_INSTANCES ||
+  "https://inv.nadeko.net,https://invidious.nerdvpn.de,https://yt.chocolatemoo53.com,https://invidious.f5.si")
+  .split(",").map(s => s.trim()).filter(Boolean);
+
 let nowPlaying = null;
 let lastPlayInfo = null;
-const prepCache = new Map(); // watch_url -> trang thai chuan bi am thanh
+const prepCache = new Map();
 const connStates = new Map();
 
 function log(...args) { console.log(new Date().toISOString(), ...args); }
@@ -56,7 +62,7 @@ http.createServer((req, res) => {
   const states = ENDPOINTS.map(u => ({ endpoint: shortEp(u), state: connStates.get(u) || "?" }));
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "xiaozhi-youtube-mcp-cloud", version: "1.4.0",
+    res.end(JSON.stringify({ ok: true, service: "xiaozhi-youtube-mcp-cloud", version: VERSION,
                              connections: states, now_playing: nowPlaying, last_play: lastPlayInfo,
                              ytdlp_ready: ytdlpReady, cookies_present: cookiesPresent }));
   } else {
@@ -66,7 +72,7 @@ http.createServer((req, res) => {
   }
 }).listen(PORT, () => log("HTTP health server on port", PORT));
 
-/* ---------------- Tim kiem: cac instance Piped chay dua song song ---------------- */
+/* ---------------- Tim kiem bai hat: cac instance Piped chay dua ---------------- */
 async function searchYouTube(query, limit) {
   const attempts = PIPED_INSTANCES.map(base => (async () => {
     const r = await fetch(base + "/search?q=" + encodeURIComponent(query) + "&filter=music_songs",
@@ -84,21 +90,6 @@ async function searchYouTube(query, limit) {
     log("Piped search song song that bai, chuyen sang yt-dlp search");
     return searchWithYtdlp(query, limit);
   }
-}
-async function getAudioStreamPiped(videoId) {
-  let lastErr = null;
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const r = await fetch(base + "/streams/" + encodeURIComponent(videoId), { signal: AbortSignal.timeout(8000) });
-      if (!r.ok) { lastErr = new Error(base + " HTTP " + r.status); continue; }
-      const data = await r.json();
-      const streams = (data.audioStreams || []).slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      if (!streams.length) { lastErr = new Error(base + " khong co audio stream"); continue; }
-      const pick = streams.find(s => /audio\/mp4/.test(s.mimeType || "")) || streams[0];
-      return { url: pick.url, mimeType: pick.mimeType || "audio/mp4" };
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error("Piped streams unavailable");
 }
 
 /* ---------------- yt-dlp + cookies ---------------- */
@@ -141,14 +132,36 @@ function runYtdlp(args, timeoutMs) {
       });
   });
 }
-async function resolveWithYtdlp(videoId) {
-  if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
+function ytdlpBaseArgs() {
   const args = ["--no-warnings", "--no-check-certificates", "--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url"];
   if (ensureCookies()) args.push("--cookies", COOKIES_PATH);
-  args.push("https://www.youtube.com/watch?v=" + videoId);
-  const url = (await runYtdlp(args, 30000)).split("\n").filter(Boolean)[0];
-  if (!url) throw new Error("yt-dlp không trả về link âm thanh");
-  return { url, mimeType: "audio/mp4" };
+  return args;
+}
+/* Thu lan luot nhieu player_client — YouTube hay chan rieng tung client. */
+async function resolveWithYtdlp(videoId) {
+  if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
+  const watch = "https://www.youtube.com/watch?v=" + videoId;
+  const strategies = [
+    { label: "client=web", extra: ["--extractor-args", "youtube:player_client=web"] },
+    { label: "client=mac-dinh", extra: [] },
+    { label: "client=android", extra: ["--extractor-args", "youtube:player_client=android"] },
+    { label: "client=ios", extra: ["--extractor-args", "youtube:player_client=ios"] },
+    { label: "client=tv", extra: ["--extractor-args", "youtube:player_client=tv"] },
+    { label: "impersonate-chrome", extra: ["--impersonate", "chrome", "--extractor-args", "youtube:player_client=web"] }
+  ];
+  const errors = [];
+  for (const s of strategies) {
+    try {
+      const out = await runYtdlp([...ytdlpBaseArgs(), ...s.extra, watch], 25000);
+      const url = out.split("\n").filter(Boolean)[0];
+      if (url) { log("yt-dlp resolve OK bang", s.label); return { url, mimeType: "audio/mp4", via: "yt-dlp " + s.label }; }
+      errors.push(s.label + ": khong tra link");
+    } catch (e) {
+      errors.push(s.label + ": " + e.message.slice(0, 140));
+      log("yt-dlp", s.label, "loi:", e.message.slice(0, 140));
+    }
+  }
+  throw new Error(errors.join(" | ").slice(0, 600));
 }
 async function searchWithYtdlp(query, limit) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
@@ -158,11 +171,46 @@ async function searchWithYtdlp(query, limit) {
     video_id: e.id, title: e.title || "", channel: e.channel || e.uploader || "",
     watch_url: "https://www.youtube.com/watch?v=" + e.id }));
 }
-ensureCookies();
-ensureYtdlp();
 
-/* ---------------- Chuan bi am thanh o NEN: resolve + tai ve bo dem ---------------- */
-function getPrep(watchUrl) { return prepCache.get(watchUrl); }
+/* ---------------- Cac nguon du phong ---------------- */
+async function resolveInvidious(videoId) {
+  const attempts = INVIDIOUS_INSTANCES.map(base => (async () => {
+    const r = await fetch(base + "/api/v1/videos/" + encodeURIComponent(videoId) + "?local=true",
+                          { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(base + " HTTP " + r.status);
+    const d = await r.json();
+    const fmts = (d.adaptiveFormats || []).filter(f => /^audio\//.test(f.type || ""))
+      .sort((a, b) => (parseInt(b.bitrate) || 0) - (parseInt(a.bitrate) || 0));
+    if (!fmts.length) throw new Error(base + " khong co audio");
+    return { url: fmts[0].url, mimeType: String(fmts[0].type || "audio/mp4").split(";")[0], via: "invidious " + base };
+  })());
+  return Promise.any(attempts);
+}
+async function resolvePipedStreams(videoId) {
+  const attempts = PIPED_INSTANCES.map(base => (async () => {
+    const r = await fetch(base + "/streams/" + encodeURIComponent(videoId), { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(base + " HTTP " + r.status);
+    const data = await r.json();
+    const streams = (data.audioStreams || []).slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    if (!streams.length) throw new Error(base + " khong co audio stream");
+    const pick = streams.find(s => /audio\/mp4/.test(s.mimeType || "")) || streams[0];
+    return { url: pick.url, mimeType: pick.mimeType || "audio/mp4", via: "piped " + base };
+  })());
+  return Promise.any(attempts);
+}
+async function resolveSoundCloud(query) {
+  if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
+  const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--flat-playlist", "-J", "scsearch1:" + query], 25000);
+  const data = JSON.parse(out);
+  const e = (data.entries || []).filter(Boolean)[0];
+  if (!e || !e.url) throw new Error("SoundCloud khong co ket qua");
+  const urlOut = await runYtdlp(["--no-warnings", "--no-check-certificates", "-f", "bestaudio/best", "--get-url", e.url], 25000);
+  const url = urlOut.split("\n").filter(Boolean)[0];
+  if (!url) throw new Error("SoundCloud khong tra link");
+  return { url, mimeType: "audio/mpeg", via: "soundcloud" };
+}
+
+/* ---------------- Chuan bi am thanh o NEN ---------------- */
 function startPrepare(video) {
   const key = video.watch_url;
   const old = prepCache.get(key);
@@ -170,19 +218,23 @@ function startPrepare(video) {
   const st = { status: "preparing", buf: Buffer.alloc(0), total: 0, done: false,
                error: null, mime: "audio/mp4", title: video.title, startedAt: Date.now() };
   prepCache.set(key, st);
-  if (prepCache.size > 2) { // chi giu 2 bai gan nhat
+  if (prepCache.size > 2) {
     for (const k of prepCache.keys()) { if (k !== key) { prepCache.delete(k); break; } }
   }
   (async () => {
+    const errs = [];
+    let audio = null;
+    const tryStep = async (label, fn) => {
+      if (audio) return;
+      try { audio = await fn(); log("Lấy được link nhạc qua:", audio.via || label); }
+      catch (e) { errs.push(label + ": " + (e && e.message ? e.message.slice(0, 200) : String(e))); log(label, "thất bại:", (e && e.message || "").slice(0, 200)); }
+    };
     try {
-      let audio = null;
-      try { audio = await resolveWithYtdlp(video.video_id); }
-      catch (e) { log("yt-dlp resolve loi:", e.message); }
-      if (!audio) {
-        try { audio = await getAudioStreamPiped(video.video_id); }
-        catch (e) { log("Piped streams loi:", e.message); }
-      }
-      if (!audio) throw new Error("Không lấy được link âm thanh bằng cả yt-dlp lẫn Piped");
+      await tryStep("yt-dlp", () => resolveWithYtdlp(video.video_id));
+      await tryStep("invidious", () => resolveInvidious(video.video_id));
+      await tryStep("piped-streams", () => resolvePipedStreams(video.video_id));
+      await tryStep("soundcloud", () => resolveSoundCloud(video.title || video.video_id));
+      if (!audio) throw new Error("Tất cả các nguồn đều thất bại — " + errs.join(" || ").slice(0, 800));
       st.mime = audio.mimeType || "audio/mp4";
       log("Đang tải nhạc về bộ đệm:", video.title);
       const r = await fetch(audio.url, { signal: AbortSignal.timeout(180000), redirect: "follow" });
@@ -231,7 +283,7 @@ async function callTool(name, args) {
     if (!results.length) throw new Error("Không tìm thấy bài hát: " + (args.query || ""));
     const video = results[0];
     nowPlaying = { title: video.title, channel: video.channel, watch_url: video.watch_url };
-    startPrepare(video); // chay nen: resolve + tai ve bo dem
+    startPrepare(video);
     lastPlayInfo = { title: video.title, search_ms: Date.now() - t0, at: new Date().toISOString() };
     log(`▶ play_song: ${video.title} (tìm kiếm ${lastPlayInfo.search_ms}ms, đang chuẩn bị nhạc ở nền)`);
     return { content: [
@@ -255,11 +307,10 @@ async function handleResourcesRead(params) {
   if (end <= start) end = start + PAGE_SIZE;
   end = Math.min(end, start + PAGE_SIZE);
   if (!url) throw new Error("Thiếu url âm thanh");
-  const st = getPrep(url);
+  const st = prepCache.get(url);
   if (!st) throw new Error("Chưa có dữ liệu chuẩn bị cho url này");
-  // Cho bo dem co du lieu (toi da ~25s cho trang dau)
   const t0 = Date.now();
-  while (Date.now() - t0 < 25000) {
+  while (Date.now() - t0 < 30000) {
     if (st.error) { log("resources/read: chuẩn bị lỗi, kết thúc luồng:", st.error); return { contents: [{ uri, mimeType: "audio/mpeg", blob: DONE_BLOB }] }; }
     if (st.total > start || st.done) break;
     await sleep(400);
@@ -272,11 +323,10 @@ async function handleResourcesRead(params) {
   if (st.total > start) {
     return { contents: [{ uri, mimeType: "audio/mpeg", blob: st.buf.subarray(start, Math.min(end, st.total)).toString("base64") }] };
   }
-  // Chua co du lieu va chua xong: tra trang rong de phia Xiaozhi doc tiep
   return { contents: [{ uri, mimeType: "audio/mpeg", blob: "" }] };
 }
 
-/* ---------------- MCP qua WebSocket — moi diem cuoi mot ket noi ---------------- */
+/* ---------------- MCP qua WebSocket ---------------- */
 function connectOne(endpoint) {
   const tag = shortEp(endpoint);
   let delay = 3000;
@@ -303,7 +353,7 @@ function connectOne(endpoint) {
           send({ jsonrpc: "2.0", id: msg.id, result: {
             protocolVersion: (msg.params && msg.params.protocolVersion) || "2024-11-05",
             capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
-            serverInfo: { name: "XiaoZhiYouTubeMusic-Cloud", version: "1.4.0" },
+            serverInfo: { name: "XiaoZhiYouTubeMusic-Cloud", version: VERSION },
             instructions: "Đây là MCP phát nhạc YouTube chạy 24/7. Khi người dùng yêu cầu nghe/mở/phát một bài hát, hãy gọi play_song với tên bài hát. play_song trả về ResourceLink chứa âm thanh để hệ thống phát ra loa; đừng đọc URL cho người dùng." } });
           log(`[${tag}] initialize ✔`);
         } else if (msg.method === "ping") {
@@ -343,6 +393,20 @@ if (!ENDPOINTS.length) {
   log(`Sẽ kết nối ${ENDPOINTS.length} điểm cuối MCP.`);
   ENDPOINTS.forEach(connectOne);
 }
+
+/* ---------------- Khoi dong: phien ban yt-dlp + tu kiem tra lay nhac ---------------- */
+ensureCookies();
+(async () => {
+  if (await ensureYtdlp()) {
+    try { log("Phiên bản yt-dlp:", await runYtdlp(["--version"], 10000)); } catch (e) {}
+    try {
+      const r = await resolveWithYtdlp("dQw4w9WgXcQ");
+      log("Tự kiểm tra lấy nhạc lúc khởi động: OK qua", r.via);
+    } catch (e) {
+      log("Tự kiểm tra lấy nhạc lúc khởi động: THẤT BẠI —", e.message.slice(0, 400));
+    }
+  }
+})();
 
 /* ---------------- Tu ping giu thuc ---------------- */
 if (PUBLIC_URL) {
