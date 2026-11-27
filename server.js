@@ -21,7 +21,7 @@ const http = require("http");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const WebSocket = require("ws");
 
 const PORT = parseInt(process.env.PORT || "7860", 10);
@@ -30,7 +30,7 @@ const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
 const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
-const VERSION = "1.8.0";
+const VERSION = "1.9.0";
 
 function parseEndpoints() {
   const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
@@ -57,13 +57,67 @@ function maskUrl(u) { return String(u).replace(/token=[^&]+/i, "token=***"); }
 function shortEp(u) { return "ep#" + (ENDPOINTS.indexOf(u) + 1); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/* ---------------- HTTP health server ---------------- */
-http.createServer((req, res) => {
+/* ---------------- HTTP server: health + cong phat nhac /audio/<videoId> ----------------
+ * Co 2 gia thuyet ve cach may chu Xiaozhi lay nhac tu ResourceLink:
+ * (R) goi resources/read qua MCP voi url = description;
+ * (H) tu tai description bang HTTP GET (resource://read_from_http).
+ * De ca 2 deu chay: description tro ve /audio/<videoId> cua chinh server nay,
+ * va ca HTTP GET lan resources/read deu phuc vu tu cung mot bo dem.
+ */
+let lastPrep = null;
+function audioUrlFor(video) {
+  if (PUBLIC_URL) return PUBLIC_URL.replace(/\/+$/, "") + "/audio/" + video.video_id;
+  return video.watch_url;
+}
+function findPrepByVideoId(id) {
+  for (const st of prepCache.values()) if (st.videoId === id) return st;
+  return null;
+}
+http.createServer(async (req, res) => {
   const states = ENDPOINTS.map(u => ({ endpoint: shortEp(u), state: connStates.get(u) || "?" }));
+  const m = req.url.match(/^\/audio\/([A-Za-z0-9_-]{6,})/);
+  if (m) {
+   try {
+    const st = findPrepByVideoId(m[1]);
+    if (!st) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("chua co bai nay"); return; }
+    // Cho du lieu san sang (toi da 60s)
+    const t0 = Date.now();
+    while (Date.now() - t0 < 60000) {
+      if (st.error || st.total > 0 || st.done) break;
+      await sleep(400);
+    }
+    if (st.error) { log("HTTP /audio:", st.title, "-> loi chuan bi:", st.error); res.writeHead(502); res.end("loi chuan bi"); return; }
+    const total = st.total;
+    const range = req.headers.range || "";
+    const rm = range.match(/bytes=(\d+)-(\d*)/);
+    let start = 0, end = total - 1, status = 200;
+    if (rm) {
+      start = parseInt(rm[1]) || 0;
+      end = rm[2] ? Math.min(parseInt(rm[2]), total - 1) : total - 1;
+      status = 206;
+      if (start >= total) {
+        if (!st.done) { start = Math.max(0, total - 1); end = total - 1; }
+        else { res.writeHead(416, { "Content-Range": `bytes */${total}` }); res.end(); return; }
+      }
+    }
+    const body = st.buf.subarray(start, end + 1);
+    log(`HTTP /audio: ${st.title} -> ${status} bytes ${start}-${end}/${total} (done=${st.done}, range="${range || "-"}")`);
+    res.writeHead(status, { "Content-Type": st.mime || "audio/mp4", "Content-Length": body.length,
+                            "Accept-Ranges": "bytes",
+                            ...(status === 206 ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}) });
+    res.end(body);
+    return;
+   } catch (e) {
+    log("HTTP /audio loi xu ly:", e.message);
+    try { res.writeHead(500); res.end("loi may chu"); } catch (_) {}
+    return;
+   }
+  }
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, service: "xiaozhi-youtube-mcp-cloud", version: VERSION,
                              connections: states, now_playing: nowPlaying, last_play: lastPlayInfo,
+                             last_prep: lastPrep, pot_ready: potReady,
                              ytdlp_ready: ytdlpReady, cookies_present: cookiesPresent }));
   } else {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -125,7 +179,8 @@ function ensureCookies() {
 }
 function runYtdlp(args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    execFile(YTDLP_PATH, args, { timeout: timeoutMs || 90000, maxBuffer: 4 * 1024 * 1024 },
+    execFile(YTDLP_PATH, args, { timeout: timeoutMs || 90000, maxBuffer: 4 * 1024 * 1024,
+                                 env: { ...process.env, PATH: POT_DIR + ":" + (process.env.PATH || "") } },
       (err, stdout, stderr) => {
         if (err) reject(new Error(((stderr || "").trim().split("\n").slice(-2).join(" ") || err.message).slice(0, 300)));
         else resolve(String(stdout).trim());
@@ -137,7 +192,76 @@ function ytdlpBaseArgs() {
   // tren Render khong co Deno nhung co san Node (chinh server nay chay bang Node).
   const args = ["--no-warnings", "--no-check-certificates", "--no-playlist", "--js-runtimes", "node", "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url"];
   if (ensureCookies()) args.push("--cookies", COOKIES_PATH);
+  // PO token: chi them --plugin-dirs khi provider da dung xong, neu khong yt-dlp se loi.
+  if (potReady) args.push("--plugin-dirs", POT_PLUGINS_DIR);
   return args;
+}
+
+/* ---------------- PO Token provider (bgutil ban Rust, chay nen cong 4416) ----------------
+ * YouTube doi "proof-of-origin token" moi cap dinh dang nhac cho IP datacenter.
+ * Provider nay tu sinh token bang BotGuard. Ban Rust co binary chay san:
+ * tai 1 file binary + 3 file plugin Python, khong can build.
+ * Neu dung khong duoc (mang loi...), he thong van chay nhu ban khong co POT.
+ */
+const POT_DIR = path.join(os.tmpdir(), "pot");
+const POT_BIN = path.join(POT_DIR, "bgutil-pot");
+const POT_PLUGINS_DIR = path.join(POT_DIR, "plugins");
+const POT_VERSION = "v0.8.1";
+let potReady = false;
+
+async function setupPot() {
+  if (process.env.POT_DISABLE) { log("PO token: bỏ qua (POT_DISABLE)"); return false; }
+  try {
+    const extractorDir = path.join(POT_PLUGINS_DIR, "bgutil", "yt_dlp_plugins", "extractor");
+    fs.mkdirSync(extractorDir, { recursive: true });
+    if (!fs.existsSync(POT_BIN)) {
+      log("Đang tải bgutil-pot (PO token provider)…");
+      const r = await fetch(`https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/${POT_VERSION}/bgutil-pot-linux-x86_64`,
+                            { redirect: "follow", signal: AbortSignal.timeout(180000) });
+      if (!r.ok) throw new Error("tải bgutil-pot HTTP " + r.status);
+      fs.writeFileSync(POT_BIN, Buffer.from(await r.arrayBuffer()));
+      fs.chmodSync(POT_BIN, 0o755);
+    }
+    for (const f of ["getpot_bgutil.py", "getpot_bgutil_cli.py", "getpot_bgutil_http.py"]) {
+      const dest = path.join(extractorDir, f);
+      if (!fs.existsSync(dest)) {
+        const relPath = `plugin/yt_dlp_plugins/extractor/${f}`;
+        const sources = [
+          `https://raw.githubusercontent.com/jim60105/bgutil-ytdlp-pot-provider-rs/${POT_VERSION}/${relPath}`,
+          `https://cdn.jsdelivr.net/gh/jim60105/bgutil-ytdlp-pot-provider-rs@${POT_VERSION}/${relPath}`
+        ];
+        let saved = false, lastErr = null;
+        for (const src of sources) {
+          for (let attempt = 0; attempt < 2 && !saved; attempt++) {
+            try {
+              const r = await fetch(src, { signal: AbortSignal.timeout(120000) });
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              fs.writeFileSync(dest, await r.text());
+              saved = true;
+            } catch (e) { lastErr = e; }
+          }
+          if (saved) break;
+        }
+        if (!saved) throw new Error("tải plugin " + f + " thất bại: " + (lastErr && lastErr.message));
+      }
+    }
+    const child = spawn(POT_BIN, ["server", "--host", "127.0.0.1", "--port", "4416"], { stdio: ["ignore", "pipe", "pipe"] });
+    child.stderr.on("data", d => log("[pot]", String(d).trim().split("\n").slice(-1)[0].slice(0, 160)));
+    child.on("exit", code => { if (potReady) log("[pot] server thoát, mã", code); potReady = false; });
+    let up = false;
+    for (let i = 0; i < 24 && !up; i++) {
+      try { const r = await fetch("http://127.0.0.1:4416/ping", { signal: AbortSignal.timeout(2000) }); up = r.ok; } catch (e) {}
+      if (!up) await sleep(500);
+    }
+    if (!up) throw new Error("POT server không mở cổng 4416");
+    potReady = true;
+    log("PO token (bgutil) sẵn sàng ✔ — yt-dlp sẽ tự xin token khi lấy nhạc YouTube");
+    return true;
+  } catch (e) {
+    potReady = false;
+    log("Không dựng được PO token provider (vẫn chạy không có POT):", e.message);
+    return false;
+  }
 }
 /* Thu lan luot nhieu player_client — YouTube hay chan rieng tung client. */
 async function resolveWithYtdlp(videoId, stopState, limit) {
@@ -206,7 +330,7 @@ async function resolvePipedStreams(videoId) {
 }
 /* SoundCloud phat theo manh HLS (m3u8) nen khong tai thang bang fetch duoc;
  * nho yt-dlp tai tron bai thanh file roi doc file vao bo dem. */
-async function resolveSoundCloudFile(query, tag) {
+async function resolveSoundCloudFile(query, tag, st) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
   const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "--flat-playlist", "-J", "scsearch1:" + query], 25000);
   const data = JSON.parse(out);
@@ -214,10 +338,37 @@ async function resolveSoundCloudFile(query, tag) {
   if (!e || !e.url) throw new Error("SoundCloud khong co ket qua");
   const prefix = "sc-" + String(tag || "x").replace(/[^A-Za-z0-9]/g, "") + "-";
   const tmpl = path.join(os.tmpdir(), prefix + "%(id)s.%(ext)s");
-  await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "-f", "bestaudio/best", "-o", tmpl, e.url], 120000);
-  const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(prefix));
+  // Neu co st (bo dem cua bai dang chuan bi): nap dan du lieu vao bo dem trong luc tai,
+  // de phia phat khong phai cho tai xong 100% moi co tieng.
+  let poller = null;
+  if (st) {
+    poller = setInterval(() => {
+      try {
+        const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(prefix) && !/\.ytdl$/.test(f));
+        if (!files.length) return;
+        let best = null, bestSize = -1;
+        for (const f of files) { const s = fs.statSync(path.join(os.tmpdir(), f)).size; if (s > bestSize) { bestSize = s; best = f; } }
+        if (!best || bestSize <= st.total) return;
+        const fd = fs.openSync(path.join(os.tmpdir(), best), "r");
+        const chunk = Buffer.alloc(bestSize - st.total);
+        fs.readSync(fd, chunk, 0, chunk.length, st.total);
+        fs.closeSync(fd);
+        st.buf = Buffer.concat([st.buf, chunk]);
+        st.total = st.buf.length;
+      } catch (err) {}
+    }, 1500);
+  }
+  try {
+    await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "-f", "bestaudio/best", "-o", tmpl, e.url], 120000);
+  } finally { if (poller) clearInterval(poller); }
+  const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(prefix) && !/\.part$|\.ytdl$/.test(f));
   if (!files.length) throw new Error("SoundCloud tai xong nhung khong thay file");
-  return { filePath: path.join(os.tmpdir(), files[0]), mimeType: "audio/mp4", via: "soundcloud" };
+  const filePath = path.join(os.tmpdir(), files[0]);
+  if (st) { // dong bo cuoi: file hoan chinh la chuan nhat
+    const full = fs.readFileSync(filePath);
+    if (full.length >= st.total) { st.buf = full; st.total = full.length; }
+  }
+  return { filePath, mimeType: "audio/mp4", via: "soundcloud", progressive: !!st };
 }
 
 /* ---------------- Chuan bi am thanh o NEN ---------------- */
@@ -226,8 +377,10 @@ function startPrepare(video, query) {
   const old = prepCache.get(key);
   if (old && (old.status === "preparing" || old.status === "ready")) return old;
   const st = { status: "preparing", buf: Buffer.alloc(0), total: 0, done: false,
-               error: null, mime: "audio/mp4", title: video.title, startedAt: Date.now() };
+               error: null, mime: "audio/mp4", title: video.title, videoId: video.video_id, startedAt: Date.now() };
   prepCache.set(key, st);
+  prepCache.set(audioUrlFor(video), st);
+  lastPrep = { title: video.title, status: "preparing", bytes: 0, via: null };
   if (prepCache.size > 2) {
     for (const k of prepCache.keys()) { if (k !== key) { prepCache.delete(k); break; } }
   }
@@ -239,21 +392,21 @@ function startPrepare(video, query) {
         resolveWithYtdlp(video.video_id, raceState).then(r => ({ ...r, kind: "url" })),
         resolveInvidious(video.video_id).then(r => ({ ...r, kind: "url" })),
         resolvePipedStreams(video.video_id).then(r => ({ ...r, kind: "url" })),
-        resolveSoundCloudFile(query || video.title || video.video_id, video.video_id).then(r => ({ ...r, kind: "file" }))
+        resolveSoundCloudFile(query || video.title || video.video_id, video.video_id, st).then(r => ({ ...r, kind: "file" }))
       ];
       let audio = null;
       try {
         audio = await Promise.any(candidates);
         raceState.won = true;
         log("Lấy được nhạc qua:", audio.via || "?");
+        lastPrep = { title: video.title, status: "downloading", bytes: st.total, via: audio.via || null };
       } catch (agg) {
         const msgs = (agg && agg.errors || []).map(e => (e && e.message || String(e)).slice(0, 160)).join(" || ");
         throw new Error("Tất cả các nguồn đều thất bại — " + msgs.slice(0, 800));
       }
       st.mime = audio.mimeType || "audio/mp4";
       if (audio.kind === "file") {
-        st.buf = fs.readFileSync(audio.filePath);
-        st.total = st.buf.length;
+        if (!(audio.progressive && st.total > 0)) { st.buf = fs.readFileSync(audio.filePath); st.total = st.buf.length; }
         try { fs.unlinkSync(audio.filePath); } catch (e) {}
       } else {
         log("Đang tải nhạc về bộ đệm:", video.title);
@@ -270,9 +423,11 @@ function startPrepare(video, query) {
         }
       }
       st.done = true; st.status = "ready";
+      lastPrep = { title: video.title, status: "ready", bytes: st.total, via: lastPrep && lastPrep.via };
       log(`Đã tải xong vào bộ đệm: ${video.title} (${st.total} bytes, ${Date.now() - st.startedAt}ms)`);
     } catch (e) {
       st.error = e.message; st.status = "error"; st.done = true;
+      lastPrep = { title: video.title, status: "error", bytes: st.total, via: null };
       log("Chuẩn bị âm thanh thất bại:", e.message);
     }
   })();
@@ -309,7 +464,7 @@ async function callTool(name, args) {
     log(`▶ play_song: ${video.title} (tìm kiếm ${lastPlayInfo.search_ms}ms, đang chuẩn bị nhạc ở nền)`);
     return { content: [
       { type: "text", text: `Đang phát bài hát: ${video.title}${video.channel ? " — " + video.channel : ""}` },
-      { type: "resource_link", uri: RESOURCE_URI, name: video.title, description: video.watch_url, mimeType: "audio/mp4" }
+      { type: "resource_link", uri: RESOURCE_URI, name: video.title, description: audioUrlFor(video), mimeType: "audio/mp4" }
     ] };
   }
   if (name === "now_playing") {
@@ -331,19 +486,23 @@ async function handleResourcesRead(params) {
   const st = prepCache.get(url);
   if (!st) throw new Error("Chưa có dữ liệu chuẩn bị cho url này");
   const t0 = Date.now();
-  while (Date.now() - t0 < 30000) {
+  while (Date.now() - t0 < 60000) {
     if (st.error) { log("resources/read: chuẩn bị lỗi, kết thúc luồng:", st.error); return { contents: [{ uri, mimeType: "audio/mpeg", blob: DONE_BLOB }] }; }
     if (st.total > start || st.done) break;
     await sleep(400);
   }
   if (st.error) return { contents: [{ uri, mimeType: "audio/mpeg", blob: DONE_BLOB }] };
   if (st.done && start >= st.total) {
+    log(`resources/read: start=${start} -> [DONE] (tổng ${st.total} bytes)`);
     log("Đã gửi xong toàn bộ bài hát ✔");
     return { contents: [{ uri, mimeType: "audio/mpeg", blob: DONE_BLOB }] };
   }
   if (st.total > start) {
+    const n = Math.min(end, st.total) - start;
+    log(`resources/read: start=${start} -> ${n} bytes (bộ đệm ${st.total}, done=${st.done})`);
     return { contents: [{ uri, mimeType: "audio/mpeg", blob: st.buf.subarray(start, Math.min(end, st.total)).toString("base64") }] };
   }
+  log(`resources/read: start=${start} -> trang rỗng (bộ đệm ${st.total}, done=${st.done})`);
   return { contents: [{ uri, mimeType: "audio/mpeg", blob: "" }] };
 }
 
@@ -444,6 +603,7 @@ ensureCookies();
 (async () => {
   if (!(await ensureYtdlp())) return;
   try { log("Phiên bản yt-dlp:", await runYtdlp(["--version"], 10000)); } catch (e) {}
+  await setupPot();
   diagnoseCookies();
   const watch = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
   const baseNoCookies = ["--no-warnings", "--no-check-certificates", "--no-playlist", "--js-runtimes", "node",
