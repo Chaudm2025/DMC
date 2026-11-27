@@ -1,6 +1,6 @@
 "use strict";
 /*
- * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js), v1.5
+ * Xiaozhi YouTube Music MCP — ban chay tren cloud 24/7 (Node.js), v1.6
  * ====================================================================
  * v1.4: play_song tra loi ngay (tim kiem song song), chuan bi nhac o nen.
  * v1.5: khau lay link nhac thu NHIEU chien luoc o nen cho den khi duoc:
@@ -30,7 +30,7 @@ const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
 const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
-const VERSION = "1.5.0";
+const VERSION = "1.6.0";
 
 function parseEndpoints() {
   const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
@@ -133,7 +133,9 @@ function runYtdlp(args, timeoutMs) {
   });
 }
 function ytdlpBaseArgs() {
-  const args = ["--no-warnings", "--no-check-certificates", "--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url"];
+  // --js-runtimes node: yt-dlp doi ban moi can JS runtime de trich xuat YouTube;
+  // tren Render khong co Deno nhung co san Node (chinh server nay chay bang Node).
+  const args = ["--no-warnings", "--no-check-certificates", "--no-playlist", "--js-runtimes", "node", "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url"];
   if (ensureCookies()) args.push("--cookies", COOKIES_PATH);
   return args;
 }
@@ -143,16 +145,16 @@ async function resolveWithYtdlp(videoId) {
   const watch = "https://www.youtube.com/watch?v=" + videoId;
   const strategies = [
     { label: "client=web", extra: ["--extractor-args", "youtube:player_client=web"] },
-    { label: "client=mac-dinh", extra: [] },
     { label: "client=android", extra: ["--extractor-args", "youtube:player_client=android"] },
     { label: "client=ios", extra: ["--extractor-args", "youtube:player_client=ios"] },
-    { label: "client=tv", extra: ["--extractor-args", "youtube:player_client=tv"] },
+    { label: "client=tv_embedded", extra: ["--extractor-args", "youtube:player_client=tv_embedded"] },
+    { label: "client=mweb", extra: ["--extractor-args", "youtube:player_client=mweb"] },
     { label: "impersonate-chrome", extra: ["--impersonate", "chrome", "--extractor-args", "youtube:player_client=web"] }
   ];
   const errors = [];
   for (const s of strategies) {
     try {
-      const out = await runYtdlp([...ytdlpBaseArgs(), ...s.extra, watch], 25000);
+      const out = await runYtdlp([...ytdlpBaseArgs(), ...s.extra, watch], 40000);
       const url = out.split("\n").filter(Boolean)[0];
       if (url) { log("yt-dlp resolve OK bang", s.label); return { url, mimeType: "audio/mp4", via: "yt-dlp " + s.label }; }
       errors.push(s.label + ": khong tra link");
@@ -165,7 +167,7 @@ async function resolveWithYtdlp(videoId) {
 }
 async function searchWithYtdlp(query, limit) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
-  const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--flat-playlist", "-J", `ytsearch${limit || 5}:${query}`], 25000);
+  const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "--flat-playlist", "-J", `ytsearch${limit || 5}:${query}`], 25000);
   const data = JSON.parse(out);
   return (data.entries || []).filter(e => e && e.id).map(e => ({
     video_id: e.id, title: e.title || "", channel: e.channel || e.uploader || "",
@@ -200,11 +202,11 @@ async function resolvePipedStreams(videoId) {
 }
 async function resolveSoundCloud(query) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
-  const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--flat-playlist", "-J", "scsearch1:" + query], 25000);
+  const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "--flat-playlist", "-J", "scsearch1:" + query], 25000);
   const data = JSON.parse(out);
   const e = (data.entries || []).filter(Boolean)[0];
   if (!e || !e.url) throw new Error("SoundCloud khong co ket qua");
-  const urlOut = await runYtdlp(["--no-warnings", "--no-check-certificates", "-f", "bestaudio/best", "--get-url", e.url], 25000);
+  const urlOut = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "-f", "bestaudio/best", "--get-url", e.url], 25000);
   const url = urlOut.split("\n").filter(Boolean)[0];
   if (!url) throw new Error("SoundCloud khong tra link");
   return { url, mimeType: "audio/mpeg", via: "soundcloud" };
@@ -394,18 +396,57 @@ if (!ENDPOINTS.length) {
   ENDPOINTS.forEach(connectOne);
 }
 
-/* ---------------- Khoi dong: phien ban yt-dlp + tu kiem tra lay nhac ---------------- */
+/* ---------------- Khoi dong: chan doan cookies + 3 bai kiem tra ----------------
+ * A: yt-dlp CO cookies  |  B: yt-dlp KHONG cookies  |  C: tai thang trang xem
+ * So sanh A/B/C cho biet loi nam o cookies, o IP may chu, hay o yt-dlp.
+ * Chan doan cookies chi ghi TEN cookie (khong ghi gia tri bi mat).
+ */
+function diagnoseCookies() {
+  try {
+    if (!fs.existsSync(COOKIES_PATH)) { log("Chẩn đoán cookies: chưa có file cookies"); return; }
+    const lines = fs.readFileSync(COOKIES_PATH, "utf8").split("\n").filter(l => l && !l.startsWith("#"));
+    const names = new Set();
+    let valid = 0;
+    for (const l of lines) { const p = l.split("\t"); if (p.length >= 7) { valid++; names.add(p[5]); } }
+    const important = ["__Secure-3PSID", "SAPISID", "LOGIN_INFO", "SID", "HSID", "__Secure-1PSID"];
+    const found = important.filter(n => names.has(n));
+    log(`Chẩn đoán cookies: ${valid} dòng hợp lệ; cookie quan trọng có mặt: ${found.length ? found.join(", ") : "KHÔNG CÓ cookie đăng nhập nào"}`);
+  } catch (e) { log("Chẩn đoán cookies lỗi:", e.message); }
+}
+function buildCookieHeader() {
+  try {
+    const lines = fs.readFileSync(COOKIES_PATH, "utf8").split("\n").filter(l => l && !l.startsWith("#"));
+    const pairs = [];
+    for (const l of lines) { const p = l.split("\t"); if (p.length >= 7 && /youtube\.com|google\.com/.test(p[0])) pairs.push(p[5] + "=" + p[6]); }
+    return pairs.join("; ");
+  } catch (e) { return ""; }
+}
 ensureCookies();
 (async () => {
-  if (await ensureYtdlp()) {
-    try { log("Phiên bản yt-dlp:", await runYtdlp(["--version"], 10000)); } catch (e) {}
-    try {
-      const r = await resolveWithYtdlp("dQw4w9WgXcQ");
-      log("Tự kiểm tra lấy nhạc lúc khởi động: OK qua", r.via);
-    } catch (e) {
-      log("Tự kiểm tra lấy nhạc lúc khởi động: THẤT BẠI —", e.message.slice(0, 400));
-    }
-  }
+  if (!(await ensureYtdlp())) return;
+  try { log("Phiên bản yt-dlp:", await runYtdlp(["--version"], 10000)); } catch (e) {}
+  diagnoseCookies();
+  const watch = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+  const baseNoCookies = ["--no-warnings", "--no-check-certificates", "--no-playlist", "--js-runtimes", "node",
+                         "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url",
+                         "--extractor-args", "youtube:player_client=web"];
+  try {
+    const out = await runYtdlp([...ytdlpBaseArgs(), "--extractor-args", "youtube:player_client=web", watch], 60000);
+    log("Kiểm tra A (yt-dlp CÓ cookies): OK —", out.split("\n")[0].slice(0, 60) + "…");
+  } catch (e) { log("Kiểm tra A (yt-dlp CÓ cookies): LỖI —", e.message.slice(0, 200)); }
+  try {
+    const out = await runYtdlp([...baseNoCookies, watch], 60000);
+    log("Kiểm tra B (yt-dlp KHÔNG cookies): OK —", out.split("\n")[0].slice(0, 60) + "…");
+  } catch (e) { log("Kiểm tra B (yt-dlp KHÔNG cookies): LỖI —", e.message.slice(0, 200)); }
+  try {
+    const r = await fetch(watch, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+                                              "Cookie": buildCookieHeader(), "Accept-Language": "en-US,en;q=0.9" },
+                                   redirect: "follow", signal: AbortSignal.timeout(30000) });
+    const html = await r.text();
+    log(`Kiểm tra C (tải thẳng trang YouTube): HTTP ${r.status}, ${html.length} ký tự, ` +
+        `playerResponse: ${html.includes("ytInitialPlayerResponse") ? "CÓ" : "KHÔNG"}, ` +
+        `trang đăng nhập: ${/accounts\.google\.com|ServiceLogin/.test(html) ? "CÓ" : "không"}`);
+  } catch (e) { log("Kiểm tra C (tải thẳng trang YouTube): LỖI —", e.message.slice(0, 200)); }
 })();
 
 /* ---------------- Tu ping giu thuc ---------------- */
