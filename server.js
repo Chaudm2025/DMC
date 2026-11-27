@@ -30,7 +30,7 @@ const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
 const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 
 function parseEndpoints() {
   const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
@@ -143,12 +143,15 @@ function ytdlpBaseArgs() {
 async function resolveWithYtdlp(videoId) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
   const watch = "https://www.youtube.com/watch?v=" + videoId;
+  // Thu tu uu tien: cac client di dong/Music thuong duoc YouTube cap dinh dang
+  // nhac ngay ca khi thieu PO token; client web de cuoi vi hay bi thieu dinh dang.
   const strategies = [
-    { label: "client=web", extra: ["--extractor-args", "youtube:player_client=web"] },
-    { label: "client=android", extra: ["--extractor-args", "youtube:player_client=android"] },
     { label: "client=ios", extra: ["--extractor-args", "youtube:player_client=ios"] },
+    { label: "client=android", extra: ["--extractor-args", "youtube:player_client=android"] },
+    { label: "client=web_music", extra: ["--extractor-args", "youtube:player_client=web_music"] },
     { label: "client=tv_embedded", extra: ["--extractor-args", "youtube:player_client=tv_embedded"] },
-    { label: "client=mweb", extra: ["--extractor-args", "youtube:player_client=mweb"] },
+    { label: "client=android_music", extra: ["--extractor-args", "youtube:player_client=android_music"] },
+    { label: "client=web", extra: ["--extractor-args", "youtube:player_client=web;formats=missing_pot"] },
     { label: "impersonate-chrome", extra: ["--impersonate", "chrome", "--extractor-args", "youtube:player_client=web"] }
   ];
   const errors = [];
@@ -431,9 +434,9 @@ ensureCookies();
                          "-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url",
                          "--extractor-args", "youtube:player_client=web"];
   try {
-    const out = await runYtdlp([...ytdlpBaseArgs(), "--extractor-args", "youtube:player_client=web", watch], 60000);
-    log("Kiểm tra A (yt-dlp CÓ cookies): OK —", out.split("\n")[0].slice(0, 60) + "…");
-  } catch (e) { log("Kiểm tra A (yt-dlp CÓ cookies): LỖI —", e.message.slice(0, 200)); }
+    const r = await resolveWithYtdlp("dQw4w9WgXcQ");
+    log("Kiểm tra A (yt-dlp CÓ cookies, tất cả client): OK qua", r.via);
+  } catch (e) { log("Kiểm tra A (yt-dlp CÓ cookies, tất cả client): LỖI —", e.message.slice(0, 300)); }
   try {
     const out = await runYtdlp([...baseNoCookies, watch], 60000);
     log("Kiểm tra B (yt-dlp KHÔNG cookies): OK —", out.split("\n")[0].slice(0, 60) + "…");
