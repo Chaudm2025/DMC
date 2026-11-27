@@ -30,7 +30,7 @@ const RESOURCE_URI = "resource://read_from_http";
 const PAGE_SIZE = 100 * 1024;
 const DONE_BLOB = Buffer.from("[DONE]", "utf8").toString("base64");
 const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 
 function parseEndpoints() {
   const raw = process.env.MCP_ENDPOINTS || process.env.MCP_ENDPOINT || "";
@@ -140,7 +140,7 @@ function ytdlpBaseArgs() {
   return args;
 }
 /* Thu lan luot nhieu player_client — YouTube hay chan rieng tung client. */
-async function resolveWithYtdlp(videoId) {
+async function resolveWithYtdlp(videoId, stopState, limit) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
   const watch = "https://www.youtube.com/watch?v=" + videoId;
   // Thu tu uu tien: cac client di dong/Music thuong duoc YouTube cap dinh dang
@@ -155,7 +155,8 @@ async function resolveWithYtdlp(videoId) {
     { label: "impersonate-chrome", extra: ["--impersonate", "chrome", "--extractor-args", "youtube:player_client=web"] }
   ];
   const errors = [];
-  for (const s of strategies) {
+  for (const s of strategies.slice(0, limit || strategies.length)) {
+    if (stopState && stopState.won) throw new Error("Đã có nguồn khác thắng, dừng yt-dlp");
     try {
       const out = await runYtdlp([...ytdlpBaseArgs(), ...s.extra, watch], 40000);
       const url = out.split("\n").filter(Boolean)[0];
@@ -203,20 +204,24 @@ async function resolvePipedStreams(videoId) {
   })());
   return Promise.any(attempts);
 }
-async function resolveSoundCloud(query) {
+/* SoundCloud phat theo manh HLS (m3u8) nen khong tai thang bang fetch duoc;
+ * nho yt-dlp tai tron bai thanh file roi doc file vao bo dem. */
+async function resolveSoundCloudFile(query, tag) {
   if (!(await ensureYtdlp())) throw new Error("yt-dlp chưa sẵn sàng");
   const out = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "--flat-playlist", "-J", "scsearch1:" + query], 25000);
   const data = JSON.parse(out);
   const e = (data.entries || []).filter(Boolean)[0];
   if (!e || !e.url) throw new Error("SoundCloud khong co ket qua");
-  const urlOut = await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "-f", "bestaudio/best", "--get-url", e.url], 25000);
-  const url = urlOut.split("\n").filter(Boolean)[0];
-  if (!url) throw new Error("SoundCloud khong tra link");
-  return { url, mimeType: "audio/mpeg", via: "soundcloud" };
+  const prefix = "sc-" + String(tag || "x").replace(/[^A-Za-z0-9]/g, "") + "-";
+  const tmpl = path.join(os.tmpdir(), prefix + "%(id)s.%(ext)s");
+  await runYtdlp(["--no-warnings", "--no-check-certificates", "--js-runtimes", "node", "-f", "bestaudio/best", "-o", tmpl, e.url], 120000);
+  const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(prefix));
+  if (!files.length) throw new Error("SoundCloud tai xong nhung khong thay file");
+  return { filePath: path.join(os.tmpdir(), files[0]), mimeType: "audio/mp4", via: "soundcloud" };
 }
 
 /* ---------------- Chuan bi am thanh o NEN ---------------- */
-function startPrepare(video) {
+function startPrepare(video, query) {
   const key = video.watch_url;
   const old = prepCache.get(key);
   if (old && (old.status === "preparing" || old.status === "ready")) return old;
@@ -227,31 +232,42 @@ function startPrepare(video) {
     for (const k of prepCache.keys()) { if (k !== key) { prepCache.delete(k); break; } }
   }
   (async () => {
-    const errs = [];
-    let audio = null;
-    const tryStep = async (label, fn) => {
-      if (audio) return;
-      try { audio = await fn(); log("Lấy được link nhạc qua:", audio.via || label); }
-      catch (e) { errs.push(label + ": " + (e && e.message ? e.message.slice(0, 200) : String(e))); log(label, "thất bại:", (e && e.message || "").slice(0, 200)); }
-    };
     try {
-      await tryStep("yt-dlp", () => resolveWithYtdlp(video.video_id));
-      await tryStep("invidious", () => resolveInvidious(video.video_id));
-      await tryStep("piped-streams", () => resolvePipedStreams(video.video_id));
-      await tryStep("soundcloud", () => resolveSoundCloud(video.title || video.video_id));
-      if (!audio) throw new Error("Tất cả các nguồn đều thất bại — " + errs.join(" || ").slice(0, 800));
+      // Tat ca cac nguon chay DUA dong thoi — nguon nao xong truoc thi dung nguon do.
+      const raceState = { won: false };
+      const candidates = [
+        resolveWithYtdlp(video.video_id, raceState).then(r => ({ ...r, kind: "url" })),
+        resolveInvidious(video.video_id).then(r => ({ ...r, kind: "url" })),
+        resolvePipedStreams(video.video_id).then(r => ({ ...r, kind: "url" })),
+        resolveSoundCloudFile(query || video.title || video.video_id, video.video_id).then(r => ({ ...r, kind: "file" }))
+      ];
+      let audio = null;
+      try {
+        audio = await Promise.any(candidates);
+        raceState.won = true;
+        log("Lấy được nhạc qua:", audio.via || "?");
+      } catch (agg) {
+        const msgs = (agg && agg.errors || []).map(e => (e && e.message || String(e)).slice(0, 160)).join(" || ");
+        throw new Error("Tất cả các nguồn đều thất bại — " + msgs.slice(0, 800));
+      }
       st.mime = audio.mimeType || "audio/mp4";
-      log("Đang tải nhạc về bộ đệm:", video.title);
-      const r = await fetch(audio.url, { signal: AbortSignal.timeout(180000), redirect: "follow" });
-      if (!r.ok || !r.body) throw new Error("Tải âm thanh lỗi HTTP " + r.status);
-      const reader = r.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const b = Buffer.from(value);
-        st.buf = Buffer.concat([st.buf, b]);
+      if (audio.kind === "file") {
+        st.buf = fs.readFileSync(audio.filePath);
         st.total = st.buf.length;
-        if (st.total > MAX_AUDIO_BYTES) { try { await reader.cancel(); } catch (e) {} break; }
+        try { fs.unlinkSync(audio.filePath); } catch (e) {}
+      } else {
+        log("Đang tải nhạc về bộ đệm:", video.title);
+        const r = await fetch(audio.url, { signal: AbortSignal.timeout(180000), redirect: "follow" });
+        if (!r.ok || !r.body) throw new Error("Tải âm thanh lỗi HTTP " + r.status);
+        const reader = r.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const b = Buffer.from(value);
+          st.buf = Buffer.concat([st.buf, b]);
+          st.total = st.buf.length;
+          if (st.total > MAX_AUDIO_BYTES) { try { await reader.cancel(); } catch (e) {} break; }
+        }
       }
       st.done = true; st.status = "ready";
       log(`Đã tải xong vào bộ đệm: ${video.title} (${st.total} bytes, ${Date.now() - st.startedAt}ms)`);
@@ -288,7 +304,7 @@ async function callTool(name, args) {
     if (!results.length) throw new Error("Không tìm thấy bài hát: " + (args.query || ""));
     const video = results[0];
     nowPlaying = { title: video.title, channel: video.channel, watch_url: video.watch_url };
-    startPrepare(video);
+    startPrepare(video, args.query);
     lastPlayInfo = { title: video.title, search_ms: Date.now() - t0, at: new Date().toISOString() };
     log(`▶ play_song: ${video.title} (tìm kiếm ${lastPlayInfo.search_ms}ms, đang chuẩn bị nhạc ở nền)`);
     return { content: [
@@ -438,6 +454,10 @@ ensureCookies();
     log("Kiểm tra A (yt-dlp CÓ cookies, tất cả client): OK qua", r.via);
   } catch (e) { log("Kiểm tra A (yt-dlp CÓ cookies, tất cả client): LỖI —", e.message.slice(0, 300)); }
   try {
+    const r = await resolveWithYtdlp("mev83eSwBcY", null, 3);
+    log("Kiểm tra A2 (bài Thấm Thoát trên YouTube): OK qua", r.via);
+  } catch (e) { log("Kiểm tra A2 (bài Thấm Thoát trên YouTube): LỖI —", e.message.slice(0, 300)); }
+  try {
     const out = await runYtdlp([...baseNoCookies, watch], 60000);
     log("Kiểm tra B (yt-dlp KHÔNG cookies): OK —", out.split("\n")[0].slice(0, 60) + "…");
   } catch (e) { log("Kiểm tra B (yt-dlp KHÔNG cookies): LỖI —", e.message.slice(0, 200)); }
@@ -450,6 +470,12 @@ ensureCookies();
         `playerResponse: ${html.includes("ytInitialPlayerResponse") ? "CÓ" : "KHÔNG"}, ` +
         `trang đăng nhập: ${/accounts\.google\.com|ServiceLogin/.test(html) ? "CÓ" : "không"}`);
   } catch (e) { log("Kiểm tra C (tải thẳng trang YouTube): LỖI —", e.message.slice(0, 200)); }
+  try {
+    const r = await resolveSoundCloudFile("Tham Thoat HuyD Remix", "bootprobe");
+    const size = fs.statSync(r.filePath).size;
+    try { fs.unlinkSync(r.filePath); } catch (e) {}
+    log("Kiểm tra D (SoundCloud, tải trọn bài mẫu): OK —", size, "bytes");
+  } catch (e) { log("Kiểm tra D (SoundCloud, tải trọn bài mẫu): LỖI —", e.message.slice(0, 200)); }
 })();
 
 /* ---------------- Tu ping giu thuc ---------------- */
